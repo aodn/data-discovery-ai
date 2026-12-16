@@ -105,7 +105,6 @@ jobs:
               await new Promise(resolve => setTimeout(resolve, 15000));
             }
             throw new Error(`Timed out waiting for deployment ${data.workflow_run_id}`);
-
       - name: Wait for ECS Deployment to Stabilise
         env:
           APP_NAME: ${{ inputs.app_name }}
