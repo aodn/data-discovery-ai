@@ -64,18 +64,106 @@ jobs:
           repositories: "appdeploy"
       - name: Trigger Deploy Workflow
         uses: actions/github-script@v8
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          DIGEST: ${{ inputs.digest }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           retries: 3
           retry-exempt-status-codes: 204
           script: |
-            github.rest.actions.createWorkflowDispatch({
+            const { data } = await github.rest.actions.createWorkflowDispatch({
               owner: 'aodn',
               repo: 'appdeploy',
               workflow_id: 'deploy.yml',
               ref: 'main',
+              return_run_details: true,
               inputs: {
                 app_name: '${{ inputs.app_name }}',
                 environment: '${{ inputs.environment }}'
               }
             })
+
+            if (!data.workflow_run_id) {
+              throw new Error('Appdeploy dispatch did not return a workflow run ID');
+            }
+            const timeout = Date.now() + 30 * 60 * 1000;
+            while (Date.now() < timeout) {
+              const { data: run } = await github.rest.actions.getWorkflowRun({
+                owner: 'aodn',
+                repo: 'appdeploy',
+                run_id: data.workflow_run_id,
+              });
+              if (run.status === 'completed') {
+                if (run.conclusion !== 'success') {
+                  throw new Error(`Deployment ${data.workflow_run_id} ended with ${run.conclusion}`);
+                }
+                core.info('Deployment succeeded');
+                return;
+              }
+              await new Promise(resolve => setTimeout(resolve, 15000));
+            }
+            throw new Error(`Timed out waiting for deployment ${data.workflow_run_id}`);
+
+      - name: Wait for ECS Deployment to Stabilise
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+
+          # Cluster and service share the same name, e.g. ogcapi-java-edge
+          ECS_CLUSTER="${APP_NAME}-${ENVIRONMENT}"
+          ECS_SERVICE="${APP_NAME}-${ENVIRONMENT}"
+
+          deadline=$(( $(date +%s) + 20 * 60 ))
+
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            svc=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --output json)
+
+            if [ "$(jq '.services | length' <<< "$svc")" -eq 0 ]; then
+              echo "::error::ECS service $ECS_SERVICE not found in cluster $ECS_CLUSTER"
+              exit 1
+            fi
+
+            state=$(jq -r '[.services[0].deployments[] | select(.status == "PRIMARY")][0].rolloutState // "UNKNOWN"' <<< "$svc")
+            deployments=$(jq '.services[0].deployments | length' <<< "$svc")
+            desired=$(jq '.services[0].desiredCount' <<< "$svc")
+            running=$(jq '.services[0].runningCount' <<< "$svc")
+            echo "rolloutState=$state deployments=$deployments running=$running desired=$desired"
+
+            if [ "$state" = "FAILED" ]; then
+              echo "::error::ECS deployment failed (circuit breaker triggered or rolled back)"
+              exit 1
+            fi
+
+            # Stable: the primary deployment completed, no old deployment is still draining,
+            # and every desired task is running.
+            if [ "$state" = "COMPLETED" ] && [ "$deployments" -eq 1 ] && [ "$desired" -gt 0 ] && [ "$running" -eq "$desired" ]; then
+              if [ -z "$DIGEST" ]; then
+                echo "No digest supplied, skipping image digest check"
+                echo "ECS service is stable"
+                exit 0
+              fi
+
+              task_arns=$(aws ecs list-tasks --cluster "$ECS_CLUSTER" --service-name "$ECS_SERVICE" --desired-status RUNNING --query 'taskArns' --output json)
+              if [ "$(jq 'length' <<< "$task_arns")" -gt 0 ]; then
+                tasks=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks $(jq -r '.[]' <<< "$task_arns") --output json)
+                total=$(jq '.tasks | length' <<< "$tasks")
+                stale=$(jq --arg d "$DIGEST" '[.tasks[] | select(any(.containers[]; .imageDigest == $d) | not)] | length' <<< "$tasks")
+                echo "tasks=$total tasksNotOnDigest=$stale expectedDigest=$DIGEST"
+
+                if [ "$total" -eq "$desired" ] && [ "$stale" -eq 0 ]; then
+                  echo "ECS service is stable on digest $DIGEST"
+                  exit 0
+                fi
+              fi
+            fi
+
+            sleep 15
+          done
+
+          echo "::error::Timed out waiting for ECS service $ECS_SERVICE to stabilise on the new image"
+          exit 1
